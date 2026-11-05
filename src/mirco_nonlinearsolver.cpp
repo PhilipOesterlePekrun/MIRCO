@@ -17,7 +17,7 @@ namespace
       auto vi = Kokkos::subview(v, i);
       auto vj = Kokkos::subview(v, j);
 
-      ViewScalarInt_d tmp("swapEntries(); tmp");
+      ViewScalarInt_d tmp(Kokkos::view_alloc(Kokkos::WithoutInitializing, "swapEntries(); tmp"));
 
       Kokkos::deep_copy(tmp, vi);
       Kokkos::deep_copy(vi, vj);
@@ -44,14 +44,14 @@ namespace MIRCO
 
     const int n0 = b0.extent(0);
 
-    ViewVector_d w(kokkosLabelPrefix + "w", n0);
+    ViewVector_d w(Kokkos::view_alloc(Kokkos::WithoutInitializing, kokkosLabelPrefix + "w"), n0);
 
-    ViewVectorInt_d activeInactiveSet(kokkosLabelPrefix + "activeInactiveSet", n0);
+    ViewVectorInt_d activeInactiveSet(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, kokkosLabelPrefix + "activeInactiveSet"),
+        n0);
 
     ViewScalarInt_d counterActive(kokkosLabelPrefix + "counterActive");
-    Kokkos::deep_copy(counterActive, 0);
     ViewScalarInt_d counterInactive(kokkosLabelPrefix + "counterInactive");
-    Kokkos::deep_copy(counterInactive, 0);
     Kokkos::parallel_for(
         n0, KOKKOS_LAMBDA(const int i) {
           if (p(i) >= nnlstol)
@@ -79,28 +79,29 @@ namespace MIRCO
     while (true)
     {
       if ((init && (activeSetSize == n0)) || iter >= maxiter) break;
-      Kokkos::View<minloc_value_t, MemorySpace_ofDefaultExec_t> minloc_w_i_d(
-          kokkosLabelPrefix + "minloc_w_i_d");
-
-      Kokkos::parallel_reduce(
-          n0,
-          KOKKOS_LAMBDA(const int i, minloc_value_t& ml) {
-            const double wi = w(i);
-            if (wi < ml.val)
-            {
-              ml.val = wi;
-              ml.loc = i;
-            }
-          },
-          minloc_t(minloc_w_i_d));
-
-      minloc_value_t minloc_w_i_h;
-      Kokkos::deep_copy(minloc_w_i_h, minloc_w_i_d);
-
-      if (init && (minloc_w_i_h.val >= -nnlstol)) break;
-
       if (init)
       {
+        // A warm start first solves its initial contact set before a residual is available.
+        Kokkos::View<minloc_value_t, MemorySpace_ofDefaultExec_t> minloc_w_i_d(
+            kokkosLabelPrefix + "minloc_w_i_d");
+
+        Kokkos::parallel_reduce(
+            n0,
+            KOKKOS_LAMBDA(const int i, minloc_value_t& ml) {
+              const double wi = w(i);
+              if (wi < ml.val)
+              {
+                ml.val = wi;
+                ml.loc = i;
+              }
+            },
+            minloc_t(minloc_w_i_d));
+
+        minloc_value_t minloc_w_i_h;
+        Kokkos::deep_copy(minloc_w_i_h, minloc_w_i_d);
+
+        if (minloc_w_i_h.val >= -nnlstol) break;
+
         Kokkos::View<minloc_value_t, MemorySpace_ofDefaultExec_t> minloc_w_iInactive_d(
             kokkosLabelPrefix + "minloc_w_iInactive_d");
         Kokkos::parallel_reduce(
@@ -130,7 +131,9 @@ namespace MIRCO
 
         // Compact versions of H and b0, i.e. H_I and \overbar{u}_I in line 6 of Algorithm 3,
         // (Bemporad & Paggi, 2015)
-        ViewVector_d b0s_compact(kokkosLabelPrefix + "b0_compact", activeSetSize);
+        ViewVector_d b0s_compact(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, kokkosLabelPrefix + "b0_compact"),
+            activeSetSize);
         if (activeSetSize > 1)
         {
           ViewMatrix_d H_compact;
@@ -139,7 +142,9 @@ namespace MIRCO
             static auto timer = Teuchos::TimeMonitor::getNewCounter("PrepareLinearSystem");
             FenceForTiming();
             Teuchos::TimeMonitor monitor(*timer);
-            H_compact = ViewMatrix_d(kokkosLabelPrefix + "H_compact", activeSetSize, activeSetSize);
+            H_compact = ViewMatrix_d(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, kokkosLabelPrefix + "H_compact"),
+                activeSetSize, activeSetSize);
 
             Kokkos::parallel_for(
                 activeSetSize, KOKKOS_LAMBDA(const int i) {
@@ -152,7 +157,9 @@ namespace MIRCO
                   }
                 });
 
-            ipiv = ViewVectorInt_d(kokkosLabelPrefix + "ipiv", activeSetSize);
+            ipiv = ViewVectorInt_d(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, kokkosLabelPrefix + "ipiv"),
+                activeSetSize);
             FenceForTiming();
           }
 
@@ -234,10 +241,16 @@ namespace MIRCO
 
           if (minloc_alpha_i_h.loc > -1)
           {
-            Kokkos::deep_copy(Kokkos::subview(p, activeInactiveSet(minloc_alpha_i_h.loc)), 0.0);
-            // Note: `swapEntries()` may not be very efficient on GPU because it does not use
-            // `Kokkos::kokkos_swap()`, as that can only be used in parallel lambda
-            swapEntries(activeInactiveSet, minloc_alpha_i_h.loc, --activeSetSize);
+            const int removeIndex = minloc_alpha_i_h.loc;
+            const int lastIndex = --activeSetSize;
+            // Read the stored index in its execution space, not from the host.
+            Kokkos::parallel_for(
+                1, KOKKOS_LAMBDA(const int) {
+                  const int removedId = activeInactiveSet(removeIndex);
+                  p(removedId) = 0.0;
+                  activeInactiveSet(removeIndex) = activeInactiveSet(lastIndex);
+                  activeInactiveSet(lastIndex) = removedId;
+                });
           }
         }
       }
@@ -245,8 +258,9 @@ namespace MIRCO
 
     // Construct the final active set (the lower half of activeInactiveSet), as well as the compact
     // final pressure vector
-    activeSetf = ViewVectorInt_d("activeSetf", activeSetSize);
-    pf = ViewVector_d("pf", activeSetSize);
+    activeSetf = ViewVectorInt_d(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "activeSetf"), activeSetSize);
+    pf = ViewVector_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "pf"), activeSetSize);
     Kokkos::parallel_for(
         activeSetSize, KOKKOS_LAMBDA(const int i) {
           activeSetf(i) = activeSet0(activeInactiveSet(i));

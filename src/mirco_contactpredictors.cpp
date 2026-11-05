@@ -23,13 +23,13 @@ namespace MIRCO
         },
         n0);
 
-    activeSet0 = ViewVectorInt_d("activeSet0", n0);
-    xv0 = ViewVector_d("xv0", n0);
-    yv0 = ViewVector_d("yv0", n0);
-    b0 = ViewVector_d("b0", n0);
+    // Every selected entry is assigned by the compaction below.
+    activeSet0 = ViewVectorInt_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "activeSet0"), n0);
+    xv0 = ViewVector_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "xv0"), n0);
+    yv0 = ViewVector_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "yv0"), n0);
+    b0 = ViewVector_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "b0"), n0);
 
     ViewScalarInt_d counter("ContactSetPredictor(); counter");
-    Kokkos::deep_copy(counter, 0);
     Kokkos::parallel_for(
         N * N, KOKKOS_LAMBDA(const int a) {
           const int i = a / N;
